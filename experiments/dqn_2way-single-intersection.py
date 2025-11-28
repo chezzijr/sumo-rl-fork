@@ -10,6 +10,7 @@ if "SUMO_HOME" in os.environ:
     sys.path.append(tools)
 else:
     sys.exit("Please declare the environment variable 'SUMO_HOME'")
+os.environ["LIBSUMO_AS_TRACI"] = "1"
 import traci
 
 from sumo_rl import SumoEnvironment
@@ -21,7 +22,7 @@ if __name__ == "__main__":
         route_file="sumo_rl/nets/2way-single-intersection/single-intersection-vhvh.rou.xml",
         out_csv_name="outputs/2way-single-intersection/dqn",
         single_agent=True,
-        use_gui=True,
+        use_gui=False,
         num_seconds=100000,
     )
 

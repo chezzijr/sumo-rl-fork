@@ -325,6 +325,26 @@ class TrafficSignal:
             veh_list += self.sumo.lane.getLastStepVehicleIDs(lane)
         return veh_list
 
+    def get_lane_vehicle_type_counts(self, lane: str, vehicle_types: list) -> dict:
+        """Returns the count of vehicles by type in a specific lane.
+
+        Args:
+            lane: The lane ID to query
+            vehicle_types: List of vehicle type IDs to count
+
+        Returns:
+            Dictionary mapping vehicle type ID to count in the lane
+        """
+        type_counts = {vtype: 0 for vtype in vehicle_types}
+        vehicle_ids = self.sumo.lane.getLastStepVehicleIDs(lane)
+
+        for veh_id in vehicle_ids:
+            veh_type = self.sumo.vehicle.getTypeID(veh_id)
+            if veh_type in type_counts:
+                type_counts[veh_type] += 1
+
+        return type_counts
+
     @classmethod
     def register_reward_fn(cls, fn: Callable):
         """Registers a reward function.
