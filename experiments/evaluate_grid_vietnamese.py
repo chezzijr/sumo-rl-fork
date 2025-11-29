@@ -340,11 +340,74 @@ class GridEvaluator:
                 travel_times.append(travel_time)
                 del vehicle_departures[vid]  # Clean up
 
+    def _save_detailed_diagnostics(
+        self,
+        diagnostic_data: List[Dict],
+        episode_num: int,
+        policy_name: str = "model"
+    ):
+        """
+        Save detailed per-step diagnostics to CSV file.
+
+        Args:
+            diagnostic_data: List of per-step diagnostic dictionaries
+            episode_num: Episode number
+            policy_name: Name of policy being evaluated
+        """
+        if not diagnostic_data:
+            return
+
+        # Convert to DataFrame
+        df = pd.DataFrame(diagnostic_data)
+
+        # Save to CSV
+        csv_path = self.output_dir / f"diagnostics_{policy_name}_ep{episode_num}.csv"
+        df.to_csv(csv_path, index=False)
+        print(f"    Diagnostics saved to: {csv_path}")
+
+    def _check_starvation(self, env, threshold: float = 200.0) -> tuple[bool, Optional[str]]:
+        """
+        Check if any intersection has excessive accumulated waiting time (starvation).
+
+        Args:
+            env: SUMO environment instance
+            threshold: Waiting time threshold in seconds (default: 200s)
+
+        Returns:
+            Tuple of (is_starving, agent_id) where agent_id is the first starved agent or None
+        """
+        for agent_id in env.ts_ids:
+            ts = env.traffic_signals[agent_id]
+            # Get total accumulated waiting time for this intersection
+            total_wait = sum(ts.get_accumulated_waiting_time_per_lane())
+            if total_wait > threshold:
+                return True, agent_id
+        return False, None
+
+    def _get_fallback_action(self, agent_id: str, step: int, num_actions: int = 4) -> int:
+        """
+        Get fallback action using per-agent offset round-robin to ensure all phases get served.
+
+        Args:
+            agent_id: Agent ID
+            step: Current step number
+            num_actions: Number of available actions
+
+        Returns:
+            Action to take (round-robin through all phases)
+        """
+        # Use agent ID hash to offset the round-robin so agents don't all switch simultaneously
+        # This creates a more realistic distributed phase pattern
+        agent_offset = hash(agent_id) % num_actions
+        return (step + agent_offset) % num_actions
+
     def evaluate_model(
         self,
         model_path: str,
         num_episodes: int = 10,
-        verbose: bool = True
+        verbose: bool = True,
+        use_safeguard: bool = False,
+        starvation_threshold: float = 200.0
     ) -> Dict[str, List[float]]:
         """
         Evaluate a trained model on the grid network.
@@ -353,6 +416,8 @@ class GridEvaluator:
             model_path: Path to trained DQN model (.zip file)
             num_episodes: Number of evaluation episodes
             verbose: Whether to print progress
+            use_safeguard: Enable hybrid safeguard (fallback when starvation detected)
+            starvation_threshold: Accumulated wait time threshold for starvation detection (seconds)
 
         Returns:
             Dictionary with evaluation metrics
@@ -407,11 +472,36 @@ class GridEvaluator:
             travel_times = []
             all_waiting_times = []
 
+            # Track detailed diagnostics for analysis
+            diagnostic_data = []
+
+            # Safeguard tracking (per-agent)
+            fallback_agents = set()  # Set of agents in fallback mode
+            fallback_activation_step = {}  # Map of agent_id -> activation step
+
             while not (done or truncated):
-                # Get actions for all agents using the same model
+                # Check for starvation if safeguard is enabled
+                if use_safeguard:
+                    for agent_id in env.ts_ids:
+                        if agent_id not in fallback_agents:
+                            ts = env.traffic_signals[agent_id]
+                            total_wait = sum(ts.get_accumulated_waiting_time_per_lane())
+                            if total_wait > starvation_threshold:
+                                fallback_agents.add(agent_id)
+                                fallback_activation_step[agent_id] = step_count
+                                if verbose:
+                                    print(f"  ⚠️  SAFEGUARD: Agent {agent_id} switched to fallback at step {step_count} (wait: {total_wait:.0f}s)")
+
+                # Get actions for all agents using the same model or fallback
                 actions = {}
                 for agent_id, agent_obs in obs.items():
-                    action, _ = model.predict(agent_obs, deterministic=True)
+                    if agent_id in fallback_agents:
+                        # Use simple round-robin fallback to prevent starvation
+                        action = self._get_fallback_action(agent_id, step_count)
+                    else:
+                        # Use trained DQN model
+                        action, _ = model.predict(agent_obs, deterministic=True)
+
                     actions[agent_id] = action
 
                     # Track action counts
@@ -422,14 +512,46 @@ class GridEvaluator:
                 obs, rewards, dones, info = env.step(actions)
 
                 # Accumulate rewards
+                step_reward = 0
                 for agent_id, reward in rewards.items():
                     agent_rewards[agent_id] += reward
                     episode_reward += reward
+                    step_reward += reward
+
+                # Get current simulation time
+                current_sim_time = env.sumo.simulation.getTime()
 
                 # Track vehicle metrics
-                self._track_vehicle_metrics(vehicle_departures, travel_times, step_count, env)
+                self._track_vehicle_metrics(vehicle_departures, travel_times, current_sim_time, env)
                 if 'system_mean_waiting_time' in info:
                     all_waiting_times.append(info['system_mean_waiting_time'])
+
+                # Collect detailed diagnostics for this step
+                step_diagnostics = {
+                    'episode': episode + 1,
+                    'step': step_count,
+                    'sim_time': current_sim_time,
+                    'cumulative_reward': episode_reward,
+                    'step_reward': step_reward,
+                    'system_waiting_time': info.get('system_mean_waiting_time', 0),
+                    'arrived_vehicles': len(env.sumo.simulation.getArrivedIDList()),
+                    'departed_vehicles': len(env.sumo.simulation.getDepartedIDList()),
+                }
+
+                # Add per-agent diagnostics (queue lengths, waiting times, actions)
+                for agent_id in env.ts_ids:
+                    ts = env.traffic_signals[agent_id]
+                    # Get total queue length for this traffic signal (sum of all lanes)
+                    queue_length = sum(ts.get_lanes_queue())
+                    # Get waiting time for this traffic signal (sum of all lanes)
+                    waiting_time = sum(ts.get_accumulated_waiting_time_per_lane())
+
+                    step_diagnostics[f'{agent_id}_queue'] = queue_length
+                    step_diagnostics[f'{agent_id}_wait'] = waiting_time
+                    step_diagnostics[f'{agent_id}_action'] = actions.get(agent_id, -1)
+                    step_diagnostics[f'{agent_id}_reward'] = rewards.get(agent_id, 0)
+
+                diagnostic_data.append(step_diagnostics)
 
                 # Check if episode is done (dones dict contains "__all__" key for truncation)
                 done = dones.get("__all__", False)
@@ -464,8 +586,19 @@ class GridEvaluator:
                 print(f"  Avg waiting time: {avg_waiting_time:.2f}s")
                 print(f"  Avg travel time: {avg_travel_time:.2f}s")
 
+                # Report safeguard usage
+                if use_safeguard:
+                    if fallback_agents:
+                        agents_list = ", ".join([f"{aid} (step {fallback_activation_step[aid]})" for aid in sorted(fallback_agents)])
+                        print(f"  🛡️  Safeguard used for {len(fallback_agents)} agent(s): {agents_list}")
+                    else:
+                        print(f"  ✓ Safeguard enabled but not needed (no starvation detected)")
+
                 # Print action distribution
                 self._print_action_distribution(action_counts, episode + 1)
+
+            # Save detailed diagnostics
+            self._save_detailed_diagnostics(diagnostic_data, episode, "dqn")
 
             env.close()
 
@@ -879,6 +1012,19 @@ def main():
         help='Output directory for results (default: outputs/grid_evaluation)'
     )
 
+    parser.add_argument(
+        '--use-safeguard',
+        action='store_true',
+        help='Enable hybrid safeguard (fallback to round-robin when starvation detected)'
+    )
+
+    parser.add_argument(
+        '--starvation-threshold',
+        type=float,
+        default=200.0,
+        help='Accumulated waiting time threshold for starvation detection in seconds (default: 200.0)'
+    )
+
     args = parser.parse_args()
 
     # Create evaluator
@@ -894,7 +1040,12 @@ def main():
     if args.compare_baselines:
         evaluator.compare_policies(args.model_path, args.num_episodes)
     elif args.model_path:
-        evaluator.evaluate_model(args.model_path, args.num_episodes)
+        evaluator.evaluate_model(
+            args.model_path,
+            args.num_episodes,
+            use_safeguard=args.use_safeguard,
+            starvation_threshold=args.starvation_threshold
+        )
     else:
         parser.error("Either --model-path or --compare-baselines must be specified")
 
